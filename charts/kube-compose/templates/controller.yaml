@@ -1,0 +1,143 @@
+{{- if .Values.controller.enabled }}
+{{- $name := include "kube-compose.controller.name" . -}}
+{{- if not .Values.registry.host }}
+{{- fail "registry.host is required: the registry builds are pushed to (design section 7)" }}
+{{- end }}
+{{- if not .Values.registry.push.secretName }}
+{{- fail "registry.push.secretName is required: a dockerconfigjson Secret in the release namespace (design section 7.3)" }}
+{{- end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "kube-compose.componentLabels" (dict "ctx" . "component" "controller") | nindent 4 }}
+data:
+  config.yaml: |
+    builds:
+      {{- toYaml .Values.controller.builds | nindent 6 }}
+    git:
+      {{- toYaml .Values.controller.git | nindent 6 }}
+    registry:
+      {{- toYaml .Values.registry | nindent 6 }}
+    buildkit:
+      service: {{ include "kube-compose.buildkitd.name" . }}
+      port: {{ include "kube-compose.buildkitd.port" . }}
+      replicas: {{ .Values.buildkit.replicas }}
+      tls:
+        secretName: {{ include "kube-compose.buildkitd.tlsSecretName" . }}
+        {{- toYaml .Values.controller.buildkitTLS | nindent 8 }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "kube-compose.componentLabels" (dict "ctx" . "component" "controller") | nindent 4 }}
+spec:
+  replicas: {{ .Values.controller.replicas }}
+  selector:
+    matchLabels:
+      {{- include "kube-compose.selectorLabels" (dict "ctx" . "component" "controller") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "kube-compose.componentLabels" (dict "ctx" . "component" "controller") | nindent 8 }}
+      annotations:
+        checksum/config: {{ toYaml (list .Values.controller .Values.registry .Values.buildkit.replicas) | sha256sum | trunc 16 }}
+    spec:
+      serviceAccountName: {{ $name }}
+      # Pod Security Restricted (design 8.2).
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      {{- with .Values.controller.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.controller.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.controller.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: controller
+          image: {{ include "kube-compose.controller.image" . }}
+          imagePullPolicy: {{ .Values.controller.image.pullPolicy }}
+          args:
+            - --config=/etc/kube-compose/config.yaml
+            - --log-level={{ .Values.controller.logLevel }}
+            - --leader-elect
+            - --metrics-bind-address=:8080
+            - --health-probe-bind-address=:8081
+          env:
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+          ports:
+            - name: metrics
+              containerPort: 8080
+            - name: health
+              containerPort: 8081
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: health
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+          securityContext:
+            runAsUser: 65532
+            runAsGroup: 65532
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            {{- toYaml .Values.controller.resources | nindent 12 }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/kube-compose
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: {{ $name }}
+{{- if .Values.controller.metrics.enabled }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}-metrics
+  labels:
+    {{- include "kube-compose.componentLabels" (dict "ctx" . "component" "controller") | nindent 4 }}
+spec:
+  selector:
+    {{- include "kube-compose.selectorLabels" (dict "ctx" . "component" "controller") | nindent 4 }}
+  ports:
+    - name: metrics
+      port: 8080
+      targetPort: metrics
+{{- if .Values.controller.metrics.serviceMonitor }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "kube-compose.componentLabels" (dict "ctx" . "component" "controller") | nindent 4 }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "kube-compose.selectorLabels" (dict "ctx" . "component" "controller") | nindent 6 }}
+  endpoints:
+    - port: metrics
+{{- end }}
+{{- end }}
+{{- end }}

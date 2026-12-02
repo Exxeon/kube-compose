@@ -1,0 +1,37 @@
+kube-compose {{ .Chart.Version }} is installed in namespace {{ .Release.Namespace }}.
+
+{{- if not .Values.namespace.create }}
+
+Pod Security labels: the chart doesn't manage this namespace, so make sure it has
+  pod-security.kubernetes.io/enforce={{ include "kube-compose.podSecurityEnforce" . }}
+  pod-security.kubernetes.io/warn=restricted
+  pod-security.kubernetes.io/audit=restricted
+for example:
+  kubectl label namespace {{ .Release.Namespace }} --overwrite \
+    pod-security.kubernetes.io/enforce={{ include "kube-compose.podSecurityEnforce" . }} \
+    pod-security.kubernetes.io/warn=restricted pod-security.kubernetes.io/audit=restricted
+With Argo CD, set them through managedNamespaceMetadata.
+{{- end }}
+
+{{- if not .Values.buildkit.admissionPolicy.enabled }}
+
+WARNING: buildkit.admissionPolicy.enabled=false. Every pod in {{ .Release.Namespace }}
+runs at buildkitd's Pod Security level ({{ include "kube-compose.podSecurityEnforce" . }}), not just buildkitd.
+{{- end }}
+
+{{- if not .Values.controller.enabled }}
+
+The build controller is disabled (controller.enabled=false): Builds stay pending,
+and buildkitd waits for its TLS Secret.
+{{- end }}
+
+ComposeApp APIs:
+{{- range $name := keys .Values.rgds | sortAlpha }}
+{{- $rgd := index $.Values.rgds $name }}
+{{- if $rgd.enabled }}
+  {{ $rgd.spec.schema.kind }} ({{ $rgd.spec.schema.group | default "kro.run" }}/{{ $rgd.spec.schema.apiVersion }}): kubectl get rgd {{ $name }}
+{{- end }}
+{{- end }}
+
+Check that kro accepted them:
+  kubectl get resourcegraphdefinitions

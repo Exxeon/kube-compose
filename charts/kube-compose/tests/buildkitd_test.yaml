@@ -1,0 +1,100 @@
+suite: buildkitd security modes
+templates:
+  - templates/buildkitd.yaml
+  - templates/buildkitd-config.yaml
+tests:
+  - it: runs rootless by default, at Pod Security Baseline
+    template: templates/buildkitd.yaml
+    documentSelector:
+      path: kind
+      value: StatefulSet
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: moby/buildkit:v0.35.1-rootless
+      - equal:
+          path: spec.template.spec.containers[0].securityContext
+          value:
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: true
+      - notExists:
+          path: spec.template.spec.hostUsers
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --oci-worker-no-process-sandbox
+      - equal:
+          path: spec.template.spec.containers[0].volumeMounts[0].mountPath
+          value: /home/user/.local/share/buildkit
+
+  - it: runs rootful BuildKit in a user namespace in userns mode
+    template: templates/buildkitd.yaml
+    documentSelector:
+      path: kind
+      value: StatefulSet
+    set:
+      buildkit.securityMode: userns
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: moby/buildkit:v0.35.1
+      - equal:
+          path: spec.template.spec.hostUsers
+          value: false
+      - equal:
+          path: spec.template.spec.containers[0].securityContext.privileged
+          value: true
+      - notContains:
+          path: spec.template.spec.containers[0].args
+          content: --oci-worker-no-process-sandbox
+
+  - it: sets a Localhost seccomp profile when configured
+    template: templates/buildkitd.yaml
+    documentSelector:
+      path: kind
+      value: StatefulSet
+    set:
+      buildkit.seccompProfile: { type: Localhost, localhostProfile: profiles/buildkit.json }
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].securityContext.seccompProfile
+          value: { type: Localhost, localhostProfile: profiles/buildkit.json }
+
+  - it: uses a PVC by default and an emptyDir without persistence
+    template: templates/buildkitd.yaml
+    documentSelector:
+      path: kind
+      value: StatefulSet
+    set:
+      buildkit.persistence.enabled: false
+    asserts:
+      - notExists:
+          path: spec.volumeClaimTemplates
+      - contains:
+          path: spec.template.spec.volumes
+          content: { name: data, emptyDir: {} }
+
+  - it: never mounts a ServiceAccount token into buildkitd
+    template: templates/buildkitd.yaml
+    documentSelector:
+      path: kind
+      value: StatefulSet
+    asserts:
+      - equal:
+          path: spec.template.spec.automountServiceAccountToken
+          value: false
+
+  - it: disables process sandboxing in the rootless config only
+    template: templates/buildkitd-config.yaml
+    asserts:
+      - matchRegex:
+          path: data["buildkitd.toml"]
+          pattern: noProcessSandbox = true
+  - it: keeps process sandboxing in userns mode
+    template: templates/buildkitd-config.yaml
+    set:
+      buildkit.securityMode: userns
+    asserts:
+      - notMatchRegex:
+          path: data["buildkitd.toml"]
+          pattern: noProcessSandbox

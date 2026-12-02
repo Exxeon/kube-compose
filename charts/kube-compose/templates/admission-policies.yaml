@@ -1,0 +1,123 @@
+{{- if .Values.buildkit.admissionPolicy.enabled }}
+{{- /*
+The release namespace enforces Pod Security at buildkitd's level (baseline or
+privileged). These policies hold every other pod in it to Restricted's rules,
+and allow buildkitd's exception only for pods the StatefulSet controller creates
+for the chart's own buildkitd StatefulSet (design 8.2).
+*/ -}}
+{{- $prefix := printf "%s.%s" (include "kube-compose.fullname" .) .Release.Namespace -}}
+{{- $sts := include "kube-compose.buildkitd.name" . -}}
+{{- $sa := include "kube-compose.buildkitd.serviceAccountName" . -}}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $prefix }}.pods.kube-compose.dev
+  labels:
+    {{- include "kube-compose.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [pods]
+  variables:
+    - name: containers
+      expression: >-
+        object.spec.containers
+        + object.spec.?initContainers.orValue([])
+        + object.spec.?ephemeralContainers.orValue([])
+    - name: isBuildkitd
+      expression: >-
+        request.userInfo.username in {{ toJson .Values.buildkit.admissionPolicy.statefulSetControllerUsers }}
+        && object.spec.?serviceAccountName.orValue('') == '{{ $sa }}'
+        && object.metadata.?ownerReferences.orValue([]).exists(r, r.kind == 'StatefulSet' && r.name == '{{ $sts }}')
+        && variables.containers.all(c, c.image.startsWith('{{ .Values.buildkit.image.repository }}:'))
+  validations:
+    - expression: >-
+        variables.isBuildkitd ||
+        (!object.spec.?hostNetwork.orValue(false) && !object.spec.?hostPID.orValue(false) && !object.spec.?hostIPC.orValue(false))
+      message: host namespaces are not allowed in this namespace (only buildkitd has an exception)
+    - expression: >-
+        variables.isBuildkitd ||
+        variables.containers.all(c, !c.?securityContext.?privileged.orValue(false))
+      message: privileged containers are not allowed in this namespace (only buildkitd has an exception)
+    - expression: >-
+        variables.isBuildkitd ||
+        variables.containers.all(c, c.?securityContext.?allowPrivilegeEscalation.orValue(true) == false)
+      message: containers must set securityContext.allowPrivilegeEscalation=false
+    - expression: >-
+        variables.isBuildkitd ||
+        variables.containers.all(c,
+          c.?securityContext.?capabilities.?drop.orValue([]).exists(d, d == 'ALL')
+          && c.?securityContext.?capabilities.?add.orValue([]).all(a, a == 'NET_BIND_SERVICE'))
+      message: containers must drop ALL capabilities and may only add NET_BIND_SERVICE
+    - expression: >-
+        variables.isBuildkitd ||
+        object.spec.?hostUsers.orValue(true) == false ||
+        variables.containers.all(c,
+          c.?securityContext.?runAsNonRoot.orValue(object.spec.?securityContext.?runAsNonRoot.orValue(false))
+          && c.?securityContext.?runAsUser.orValue(object.spec.?securityContext.?runAsUser.orValue(1)) != 0)
+      message: containers must run as non-root (runAsNonRoot=true, runAsUser not 0)
+    - expression: >-
+        variables.isBuildkitd ||
+        variables.containers.all(c,
+          c.?securityContext.?seccompProfile.?type.orValue(object.spec.?securityContext.?seccompProfile.?type.orValue('')) in ['RuntimeDefault', 'Localhost'])
+      message: seccompProfile.type must be RuntimeDefault or Localhost
+    - expression: >-
+        variables.isBuildkitd ||
+        (object.spec.?volumes.orValue([]).all(v, !has(v.hostPath))
+         && variables.containers.all(c, c.?ports.orValue([]).all(p, p.?hostPort.orValue(0) == 0)))
+      message: hostPath volumes and hostPorts are not allowed
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $prefix }}.pods.kube-compose.dev
+  labels:
+    {{- include "kube-compose.labels" . | nindent 4 }}
+spec:
+  policyName: {{ $prefix }}.pods.kube-compose.dev
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: {{ .Release.Namespace }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $prefix }}.statefulsets.kube-compose.dev
+  labels:
+    {{- include "kube-compose.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [apps]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [statefulsets]
+  validations:
+    # Otherwise any StatefulSet could borrow the buildkitd identity and get its
+    # Pod Security exception through the pod policy above.
+    - expression: >-
+        object.metadata.name == '{{ $sts }}'
+        || object.spec.template.spec.?serviceAccountName.orValue('') != '{{ $sa }}'
+      message: only the {{ $sts }} StatefulSet may use the {{ $sa }} service account
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $prefix }}.statefulsets.kube-compose.dev
+  labels:
+    {{- include "kube-compose.labels" . | nindent 4 }}
+spec:
+  policyName: {{ $prefix }}.statefulsets.kube-compose.dev
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: {{ .Release.Namespace }}
+{{- end }}

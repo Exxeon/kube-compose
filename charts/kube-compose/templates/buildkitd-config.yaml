@@ -1,0 +1,30 @@
+{{- $rootless := include "kube-compose.buildkitd.rootless" . -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "kube-compose.buildkitd.name" . }}
+  labels:
+    {{- include "kube-compose.componentLabels" (dict "ctx" . "component" "buildkitd") | nindent 4 }}
+data:
+  buildkitd.toml: |
+    [grpc]
+      address = [ {{ include "kube-compose.buildkitd.socket" . | quote }}, "tcp://0.0.0.0:{{ include "kube-compose.buildkitd.port" . }}" ]
+      [grpc.tls]
+        cert = "/certs/tls.crt"
+        key = "/certs/tls.key"
+        ca = "/certs/ca.crt"
+
+    [worker.oci]
+      enabled = true
+      {{- if $rootless }}
+      rootless = true
+      # Kubernetes can't give each RUN step its own /proc (design 8.2).
+      noProcessSandbox = true
+      {{- end }}
+      gc = true
+      reservedSpace = {{ .Values.buildkit.gc.reservedSpace | quote }}
+      maxUsedSpace = {{ .Values.buildkit.gc.maxUsedSpace | quote }}
+      minFreeSpace = {{ .Values.buildkit.gc.minFreeSpace | quote }}
+
+    [worker.containerd]
+      enabled = false
