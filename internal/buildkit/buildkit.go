@@ -96,7 +96,10 @@ var _ Builder = Client{}
 // Build implements Builder.
 func (Client) Build(ctx context.Context, req Request) (Result, error) {
 	c, err := bkclient.New(ctx, req.Address,
-		bkclient.WithGRPCDialOption(grpc.WithTransportCredentials(credentials.NewTLS(req.TLS))))
+		bkclient.WithGRPCDialOption(grpc.WithTransportCredentials(credentials.NewTLS(req.TLS))),
+		// BuildKit defaults the :authority to host:port, which gRPC rejects when
+		// it differs from the TLS server name.
+		bkclient.WithGRPCDialOption(grpc.WithAuthority(req.TLS.ServerName)))
 	if err != nil {
 		return Result{}, fmt.Errorf("connecting to buildkitd at %s: %w", req.Address, err)
 	}

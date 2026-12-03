@@ -79,6 +79,10 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.namespace
+            # BuildKit's registry auth provider keeps a token-signing seed in the
+            # Docker config directory; the root filesystem is read-only.
+            - name: DOCKER_CONFIG
+              value: /var/run/kube-compose/docker
           ports:
             - name: metrics
               containerPort: 8080
@@ -105,10 +109,15 @@ spec:
             - name: config
               mountPath: /etc/kube-compose
               readOnly: true
+            - name: run
+              mountPath: /var/run/kube-compose
       volumes:
         - name: config
           configMap:
             name: {{ $name }}
+        - name: run
+          emptyDir:
+            sizeLimit: 16Mi
 {{- if .Values.controller.metrics.enabled }}
 ---
 apiVersion: v1
