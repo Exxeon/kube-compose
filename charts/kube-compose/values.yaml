@@ -48,7 +48,7 @@ controller:
     maxConcurrentPerNamespace: 2
     timeout: 30m
     backoff: { initial: 30s, max: 10m }
-    sourceDateEpoch: commit # commit | none
+    sourceDateEpoch: commit # commit | none. Not implemented yet: builds don't set SOURCE_DATE_EPOCH
     # Fallback for build secrets and GIT_AUTH_TOKEN not found in the app's own
     # Secret (design section 4.6): an existing Secret in the release namespace.
     # Every tenant's builds can read every key here (a RUN step can copy it into

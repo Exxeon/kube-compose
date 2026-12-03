@@ -11,8 +11,8 @@ file's services, volumes, configs and secrets, and runs them on Kubernetes:
   `ComposeApp` is configurable in the chart's values.
 
 **Status:** early development. The Helm chart (kro, the `ComposeApp` RGD,
-buildkitd and its admission policies) works for services with prebuilt images.
-The build controller isn't written yet.
+buildkitd, the build controller and the admission policies) deploys services
+with prebuilt images and services built from git. There's no release yet.
 
 ## Try it on kind
 
@@ -23,6 +23,7 @@ kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api/re
 helm dependency build charts/kube-compose
 helm install kc charts/kube-compose -n kube-compose-system --create-namespace \
   --set controller.enabled=false --set buildkit.persistence.enabled=false
+# Building from git needs the controller and a registry: see hack/e2e.sh.
 kubectl label namespace kube-compose-system --overwrite \
   pod-security.kubernetes.io/enforce=baseline \
   pod-security.kubernetes.io/warn=restricted pod-security.kubernetes.io/audit=restricted
@@ -40,9 +41,14 @@ kubectl -n team-a get composeapp,deploy,svc
 
 | Task | Command |
 |---|---|
-| Unit tests | `helm unittest charts/kube-compose` ([helm-unittest](https://github.com/helm-unittest/helm-unittest)) |
+| Go lint and tests (envtest) | `make lint test` |
+| Regenerate DeepCopy code and the `Build` CRD after changing `api/` | `make generate manifests` |
+| Build the controller image | `make docker-build` |
+| Chart unit tests | `helm unittest charts/kube-compose` ([helm-unittest](https://github.com/helm-unittest/helm-unittest)) |
 | Regenerate `values.schema.json` after changing values or the kro version | `hack/gen-values-schema.py` |
-| End-to-end test on kind | `hack/e2e.sh` (`KEEP=1` keeps the cluster) |
+| End-to-end test on kind | `hack/e2e.sh` (`KEEP=1` keeps the cluster). It builds `examples/hello` from this repository at `HEAD`, which must be pushed |
+
+The Go module needs Go 1.26.8 or newer (BuildKit v0.35's minimum).
 
 ## License
 
