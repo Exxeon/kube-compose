@@ -1,3 +1,7 @@
 # Helm dependencies, fetched with `helm dependency build`
 charts/*/charts/
 .DS_Store
+
+# Go
+bin/
+cover.out

@@ -61,9 +61,13 @@ rules:
   - apiGroups: [coordination.k8s.io]
     resources: [leases]
     verbs: [get, list, watch, create, update, patch, delete]
-  # Discover buildkitd replicas.
+  # Discover buildkitd replicas, and restart them after the server certificate
+  # rotates (buildkitd only reads it at start-up).
   - apiGroups: [""]
-    resources: [pods, endpoints]
+    resources: [pods]
+    verbs: [get, list, watch, delete, deletecollection]
+  - apiGroups: [""]
+    resources: [endpoints]
     verbs: [get, list, watch]
   - apiGroups: [discovery.k8s.io]
     resources: [endpointslices]
