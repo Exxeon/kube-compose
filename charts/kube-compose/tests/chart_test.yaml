@@ -1,0 +1,113 @@
+suite: namespace, controller and admission policies
+templates:
+  - templates/namespace.yaml
+  - templates/controller.yaml
+  - templates/controller-rbac.yaml
+  - templates/admission-policies.yaml
+set:
+  registry.host: registry.example.com
+  registry.push.secretName: push
+tests:
+  - it: labels the namespace baseline in rootless mode
+    template: templates/namespace.yaml
+    set:
+      namespace.create: true
+    release:
+      namespace: kube-compose-system
+    asserts:
+      - equal:
+          path: metadata.labels["pod-security.kubernetes.io/enforce"]
+          value: baseline
+      - equal:
+          path: metadata.labels["pod-security.kubernetes.io/warn"]
+          value: restricted
+
+  - it: labels the namespace privileged in userns mode
+    template: templates/namespace.yaml
+    set:
+      namespace.create: true
+      buildkit.securityMode: userns
+    asserts:
+      - equal:
+          path: metadata.labels["pod-security.kubernetes.io/enforce"]
+          value: privileged
+
+  - it: doesn't render a Namespace by default
+    template: templates/namespace.yaml
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: requires registry.host when the controller is enabled
+    template: templates/controller.yaml
+    set:
+      registry.host: ""
+    asserts:
+      - failedTemplate:
+          errorPattern: registry.host is required
+
+  - it: requires the push Secret when the controller is enabled
+    template: templates/controller.yaml
+    set:
+      registry.push.secretName: ""
+    asserts:
+      - failedTemplate:
+          errorPattern: registry.push.secretName is required
+
+  - it: renders no controller objects when disabled
+    template: templates/controller.yaml
+    set:
+      controller.enabled: false
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: runs the controller at Pod Security Restricted
+    template: templates/controller.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - equal:
+          path: spec.template.spec.securityContext
+          value: { runAsNonRoot: true, seccompProfile: { type: RuntimeDefault } }
+      - equal:
+          path: spec.template.spec.containers[0].securityContext.allowPrivilegeEscalation
+          value: false
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: ghcr.io/exxeon/kube-compose-build-controller:0.1.0-dev
+
+  - it: gives the controller read-only, name-based access to tenant Secrets
+    template: templates/controller-rbac.yaml
+    documentSelector:
+      path: kind
+      value: ClusterRole
+    asserts:
+      - contains:
+          path: rules
+          content: { apiGroups: [""], resources: [secrets], verbs: [get] }
+
+  - it: binds both admission policies to the release namespace
+    template: templates/admission-policies.yaml
+    release:
+      name: kc
+      namespace: kube-compose-system
+    asserts:
+      - hasDocuments:
+          count: 4
+      - equal:
+          path: spec.matchResources.namespaceSelector.matchLabels["kubernetes.io/metadata.name"]
+          value: kube-compose-system
+        documentSelector:
+          path: kind
+          value: ValidatingAdmissionPolicyBinding
+          matchMany: true
+
+  - it: renders no admission policies when disabled
+    template: templates/admission-policies.yaml
+    set:
+      buildkit.admissionPolicy.enabled: false
+    asserts:
+      - hasDocuments:
+          count: 0

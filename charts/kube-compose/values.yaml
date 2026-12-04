@@ -1,0 +1,613 @@
+# kube-compose Helm chart values. The design is in docs/design.md.
+#
+# values.schema.json validates the structure; CEL in the RGDs is only checked
+# in-cluster, by kro, when it accepts the ResourceGraphDefinition.
+
+# -- Release namespace. Everything (controller, kro, buildkitd) runs here.
+namespace:
+  # Render a Namespace object with the Pod Security labels below.
+  # Leave false when the namespace already exists (helm --create-namespace or Argo CD);
+  # then apply the labels yourself or via Argo CD managedNamespaceMetadata.
+  create: false
+  # Pod Security labels are derived from buildkit.securityMode:
+  #   rootless -> enforce=baseline,   warn/audit=restricted
+  #   userns   -> enforce=privileged, warn/audit=restricted
+  extraLabels: {}
+
+# -- kro subchart (oci://registry.k8s.io/kro/charts/kro). Disable if the cluster
+# already runs kro >= the pinned version.
+kro:
+  enabled: true
+  config:
+    rgd:
+      maxCollectionSize: 1000
+    # The default RGD uses omit() for optional fields. With kro.enabled=false,
+    # enable this gate on your own kro installation.
+    featureGates:
+      CELOmitFunction: true
+
+# -- Build controller
+controller:
+  # The controller isn't released yet. Set false to install the rest of the chart
+  # (kro, RGDs, buildkitd) without it; Builds then stay pending.
+  enabled: true
+  image:
+    repository: ghcr.io/exxeon/kube-compose-build-controller
+    tag: ""                 # defaults to .Chart.AppVersion
+    pullPolicy: IfNotPresent
+  replicas: 2               # leader election
+  logLevel: info
+  resources:
+    requests: { cpu: 100m, memory: 128Mi }
+    limits: { memory: 512Mi }
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  builds:
+    maxConcurrent: 8
+    maxConcurrentPerNamespace: 2
+    timeout: 30m
+    backoff: { initial: 30s, max: 10m }
+    sourceDateEpoch: commit # commit | none
+    # Fallback for build secrets and GIT_AUTH_TOKEN not found in the app's own
+    # Secret (design section 4.6): an existing Secret in the release namespace.
+    # Every tenant's builds can read every key here (a RUN step can copy it into
+    # an image), so only put shared, low-privilege tokens in it.
+    platformSecret:
+      name: ""              # empty = no fallback
+  git:
+    # Build contexts on other hosts are rejected by the controller.
+    allowedHosts: [github.com, gitlab.com]
+  buildkitTLS:              # self-managed CA + certs for controller <-> buildkitd mTLS
+    validity: 8760h
+    rotateBefore: 720h
+  metrics:
+    enabled: true
+    serviceMonitor: false
+
+# -- The registry built images are pushed to (design section 7).
+# kube-compose doesn't run a registry. It assumes yours creates repositories on
+# push: ECR (with a repository creation template for repositoryPrefix), Artifact
+# Registry (with a Docker repository named after repositoryPrefix), ACR, GHCR,
+# Docker Hub, Harbor (project = repositoryPrefix) or a plain distribution registry.
+# Images are pushed to <host>/<repositoryPrefix>/<namespace>/<app>-<service>.
+registry:
+  host: ""                  # required, e.g. 123456789012.dkr.ecr.eu-west-1.amazonaws.com
+  repositoryPrefix: kube-compose
+  insecure: false           # plain HTTP / no TLS verification; local registries only
+
+  # Push credentials: an existing Secret in the release namespace, type
+  # kubernetes.io/dockerconfigjson, with an entry for `host`. Read on every build
+  # and never cached, so a rotating Secret works. Short-lived tokens (ECR 12h,
+  # GCP 1h) need something that refreshes it, e.g. External Secrets Operator's
+  # ECRAuthorizationToken / GCRAccessToken / ACRAccessToken generators.
+  #
+  # Pulling is the platform's job: node identity (EKS/GKE/AKS), or pull secrets on
+  # tenant ServiceAccounts. kube-compose doesn't copy or reference pull Secrets.
+  push:
+    secretName: ""          # required
+    secretKey: .dockerconfigjson
+
+# -- Shared buildkitd (design section 8)
+buildkit:
+  securityMode: rootless    # rootless | userns
+  image:
+    repository: moby/buildkit
+    tag: v0.35.1            # "-rootless" is appended in rootless mode
+  replicas: 1
+  extraArgs: []             # rootless mode always adds --oci-worker-no-process-sandbox
+  persistence:
+    enabled: true           # false = emptyDir; the cache is lost when the pod restarts
+    size: 50Gi
+    storageClass: ""
+  # BuildKit garbage collection ([worker.oci] in buildkitd.toml). Sizes are bytes,
+  # a unit string ("40GB") or a percentage of the disk ("60%").
+  gc:
+    reservedSpace: 10%
+    maxUsedSpace: 80%
+    minFreeSpace: 5GB
+  # Rootless mode with type "" leaves the field unset, which needs kubelet seccompDefault=false.
+  # Use Localhost with a profile installed on the build nodes otherwise.
+  seccompProfile:
+    type: ""                # "" | Localhost
+    localhostProfile: ""
+  appArmorProfile:
+    type: ""                # "" | Localhost (Unconfined is rejected by Baseline)
+    localhostProfile: ""
+  resources:
+    requests: { cpu: "1", memory: 2Gi }
+    limits: { memory: 8Gi }
+  # Run buildkitd on a dedicated, tainted node pool in production (design 8.2), e.g.
+  #   nodeSelector: { kube-compose.dev/pool: build }
+  #   tolerations: [{ key: kube-compose.dev/build, operator: Exists, effect: NoSchedule }]
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  admissionPolicy:
+    enabled: true           # disabling it leaves the whole namespace at buildkitd's level
+    engine: vap             # vap (ValidatingAdmissionPolicy); kyverno is planned
+    # Identities the StatefulSet controller creates pods as. kubeadm, EKS and most
+    # distributions use per-controller service accounts; some use the
+    # controller-manager's own identity. Add your distribution's if it differs.
+    statefulSetControllerUsers:
+      - system:serviceaccount:kube-system:statefulset-controller
+      - system:kube-controller-manager
+  networkPolicy:
+    enabled: true
+    egressCIDRs: [0.0.0.0/0]   # git hosts, base-image registries and registry.host; tighten per cluster
+
+# -- ResourceGraphDefinitions. Each key is an RGD metadata.name; each spec is a kro
+# RGD spec, copied with toYaml (never through tpl), with one change:
+# `resources` is a map keyed by kro resource id instead of a list. The chart turns
+# it back into kro's list: sorted by key, `id` set from the key, entries with
+# `enabled: false` skipped, and the `enabled` key dropped. Everything inside each
+# entry (forEach, readyWhen, includeWhen, template, …) is exactly kro's format.
+#
+# Overriding: schema.* and resources.* are maps, so override single keys:
+#   rgds.composeapp.spec.resources.routes.enabled: false          # turn one off
+#   rgds.composeapp.spec.resources.builds.readyWhen: [ ... ]      # change one field
+#   rgds.composeapp.spec.resources.myPdbs: { forEach: …, template: … }   # add one
+# Lists inside a template (e.g. `containers`) are still replaced wholesale.
+# Use `enabled: false` rather than `null` to remove a resource: Helm's null removal
+# is unreliable when this chart is used as a subchart.
+# YAML anchors below only work inside this file.
+rgds:
+  composeapp:
+    enabled: true
+    spec:
+      schema:
+        group: compose.kube-compose.dev
+        apiVersion: v1alpha1
+        kind: ComposeApp
+        types:
+          Build:
+            context: 'string | required=true pattern="^(https|ssh)://[^#]+#[0-9a-f]{40}(:.+)?$" description="Git URL pinned to a full commit SHA. Local paths, branches and tags are rejected."'
+            dockerfile: string | default="Dockerfile"
+            target: string
+            args: "map[string]string"
+            labels: "map[string]string"
+            # Long form only: SimpleSchema has no "string or object" type (spike M0(d)).
+            secrets: '[]BuildSecretRef | description="{source, target}. target is the id the Dockerfile uses (default: source)."'
+            platforms: "[]string"
+            no_cache: boolean | default=false
+            pull: boolean | default=false
+            # Ignored: accepted so valid Compose passes, no effect.
+            cache_from: '[]string | description="Ignored by kube-compose."'
+            cache_to: '[]string | description="Ignored by kube-compose."'
+            tags: '[]string | description="Ignored by kube-compose."'
+            # … remaining ignored build fields (compatibility.md)
+          Healthcheck:
+            test: '[]string | description="[CMD, …], [CMD-SHELL, cmd] or [NONE]. Becomes a readiness probe; never restarts the container."'
+            interval: string | default="30s"
+            timeout: string | default="30s"
+            retries: integer | default=3
+            start_period: string | default="0s"
+            start_interval: string | default="5s"
+            disable: boolean | default=false
+          ResourceSpec:
+            cpus: 'string | description="Must be quoted. \"0.5\" and \"500m\" both work."'
+            memory: 'string | description="Compose suffixes (512m, 1g) are powers of 1024. Use Mi/Gi for Kubernetes quantities."'
+          Deploy:
+            replicas: integer | minimum=0
+            labels: "map[string]string"
+            resources:
+              limits: ResourceSpec
+              reservations: ResourceSpec
+            # Ignored
+            mode: 'string | description="Ignored by kube-compose."'
+            restart_policy: 'object | description="Ignored by kube-compose."'
+            # … update_config, rollback_config, placement, endpoint_mode
+          BuildSecretRef:
+            source: string | required=true
+            target: string
+          FileRef:
+            source: string | required=true
+            target: string
+            mode: integer
+            uid: 'string | description="Ignored."'
+            gid: 'string | description="Ignored."'
+          Route:
+            port: integer | required=true
+            hostnames: "[]string"
+            path: string | default="/"
+          ServiceExt:
+            routes: "[]Route"
+            node_selector: "map[string]string"
+            service_account: string
+          Service:
+            image: string
+            build: Build
+            entrypoint: "[]string"
+            command: "[]string"
+            environment: "map[string]string"
+            # Item formats aren't checked at admission: per-item CEL rules exceed the
+            # API server's cost budget inside an unbounded services map. A bad value
+            # fails when kro renders the resources (design 4.5).
+            ports: '[]string | description="Short syntax only: [HOST:]CONTAINER[/proto]."'
+            expose: '[]string | description="PORT[/proto]."'
+            healthcheck: Healthcheck
+            deploy: Deploy
+            scale: integer
+            volumes: '[]string | description="named:/path[:ro] or /path. Bind mounts are rejected."'
+            tmpfs: "[]string"
+            # Long form only: SimpleSchema has no "string or object" type (spike M0(d)).
+            configs: '[]FileRef | description="Keys of ConfigMap <app>. Mounted at /<source> or target. uid/gid ignored."'
+            secrets: '[]FileRef | description="Keys of Secret <app>. Mounted under /run/secrets, or at an absolute target. uid/gid ignored."'
+            labels: "map[string]string"
+            annotations: "map[string]string"
+            user: 'string | pattern="^[0-9]+(:[0-9]+)?$"'
+            working_dir: string
+            read_only: boolean
+            stop_grace_period: string
+            pull_policy: string | enum="always,never,missing,if_not_present,build"
+            x-kube-compose: ServiceExt
+            # Ignored (shape fallback A until spike M0(d) settles "any shape" fields)
+            depends_on: '[]string | description="Ignored: no startup ordering."'
+            restart: 'string | description="Ignored: Deployments always restart."'
+            networks: '[]string | description="Ignored."'
+            container_name: 'string | description="Ignored."'
+            env_file: '[]string | description="Ignored: no filesystem."'
+            privileged: 'boolean | description="Ignored."'
+            cap_add: '[]string | description="Ignored."'
+            profiles: '[]string | description="Ignored: every service is deployed."'
+            # … remaining ignored service fields (compatibility.md)
+          Volume:
+            external: boolean | default=false
+            name: string
+            labels: "map[string]string"
+            driver: 'string | description="Ignored. Use x-kube-compose.storage_class."'
+            driver_opts: 'map[string]string | description="Ignored."'
+            x-kube-compose:
+              size: string
+              storage_class: string
+              access_modes: "[]string"
+          Config:
+            content: 'string | description="Written as key <name> of ConfigMap <app>."'
+            file: 'string | description="Ignored: key <name> must be added to ConfigMap <app> by another tool."'
+            environment: 'string | description="Ignored."'
+            external: 'boolean | description="Ignored."'
+            name: 'string | description="Ignored."'
+          Secret:
+            file: 'string | description="Ignored: the value is key <name> of Secret <app>."'
+            environment: 'string | description="Ignored."'
+            external: 'boolean | description="Ignored."'
+            name: 'string | description="Ignored."'
+        spec:
+          services: 'map[string]Service | validation="self.all(k, k.matches(''^[a-z]([-a-z0-9]*[a-z0-9])?$'') && size(k) <= 63)"'
+          volumes: "map[string]Volume"
+          configs: "map[string]Config"
+          secrets: "map[string]Secret"
+          version: 'string | description="Ignored: obsolete in Compose too."'
+          x-kube-compose:
+            gateway:
+              parent_ref:
+                name: string
+                namespace: string
+            storage_class: string
+        status:
+          images: >-
+            ${builds.map(b, {'service': b.metadata.labels['kube-compose.dev/service'], 'image': b.status.?imageRef.orValue('')})}
+          available: >-
+            ${builtDeployments.all(d, d.status.?availableReplicas.orValue(0) == d.spec.replicas) &&
+              prebuiltDeployments.all(d, d.status.?availableReplicas.orValue(0) == d.spec.replicas)}
+
+      # Platform defaults live in the expressions below (orValue(...)): OpenAPI
+      # defaults don't apply inside an optional parent object that's absent.
+      resources:
+        # ---- storage ----------------------------------------------------------
+        volumes:
+          forEach:
+            - vol: ${schema.spec.?volumes.orValue({}).filter(k, !schema.spec.volumes[k].external).sort()}
+          template:
+            apiVersion: v1
+            kind: PersistentVolumeClaim
+            metadata:
+              name: ${schema.metadata.name + '-' + vol.replace('_', '-')}
+              labels: ${schema.spec.volumes[vol].?labels.orValue({})}
+            spec:
+              accessModes: ${schema.spec.volumes[vol].?x__dash__kube__dash__compose.?access_modes.orValue(['ReadWriteOnce'])}
+              storageClassName: >-
+                ${schema.spec.volumes[vol].?x__dash__kube__dash__compose.?storage_class
+                    .or(schema.spec.?x__dash__kube__dash__compose.?storage_class)
+                    .hasValue()
+                  ? schema.spec.volumes[vol].?x__dash__kube__dash__compose.?storage_class
+                      .or(schema.spec.?x__dash__kube__dash__compose.?storage_class).value()
+                  : omit()}
+              resources:
+                requests:
+                  storage: ${schema.spec.volumes[vol].?x__dash__kube__dash__compose.?size.orValue('1Gi')}
+
+        # One ConfigMap per app, named <app>, holding configs that have inline
+        # `content`. Other tools may add keys for configs without content; kro
+        # only manages the keys it writes (spike M0(g)).
+        appConfig:
+          includeWhen:
+            - ${schema.spec.?configs.orValue({}).exists(k, has(schema.spec.configs[k].content))}
+          template:
+            apiVersion: v1
+            kind: ConfigMap
+            metadata:
+              name: ${schema.metadata.name}
+              labels:
+                kube-compose.dev/app: ${schema.metadata.name}
+            data: >-
+              ${schema.spec.configs.transformMap(k, v, has(v.content), v.content)}
+
+        # ---- builds -----------------------------------------------------------
+        builds:
+          forEach:
+            - s: >-
+                ${schema.spec.services.filter(k, has(schema.spec.services[k].build)).sort()
+                   .map(k, {'name': k, 'svc': schema.spec.services[k]})}
+          # Ready once an image exists, so a running rebuild or a failed build
+          # doesn't block updates to every Deployment.
+          readyWhen:
+            - ${has(each.status.imageRef)}
+          template:
+            apiVersion: build.kube-compose.dev/v1alpha1
+            kind: Build
+            metadata:
+              name: ${schema.metadata.name + '-' + s.name}
+              labels:
+                kube-compose.dev/app: ${schema.metadata.name}
+                kube-compose.dev/service: ${s.name}
+            spec:
+              context: ${s.svc.build.context}
+              # Build secrets and GIT_AUTH_TOKEN come from Secret <app>, then the
+              # platform build Secret (design 4.6).
+              secretName: ${schema.metadata.name}
+              dockerfile: ${s.svc.build.dockerfile}
+              target: >-
+                ${has(s.svc.build.target) ? s.svc.build.target : omit()}
+              args: ${s.svc.build.?args.orValue({})}
+              labels: ${s.svc.build.?labels.orValue({})}
+              platforms: ${s.svc.build.?platforms.orValue([])}
+              noCache: ${s.svc.build.no_cache}
+              pull: ${s.svc.build.pull}
+              secrets: >-
+                ${s.svc.build.?secrets.orValue([]).map(e, {'id': e.?target.orValue(e.source), 'key': e.source})}
+
+        # ---- workloads --------------------------------------------------------
+        # Two collections so prebuilt services don't wait for builds (design 5.4).
+        # The second reuses the first through YAML anchors; only the image differs.
+        builtDeployments:
+          # The ComposeApp is Ready only when every service's current spec is rolled
+          # out and available (kro otherwise counts a Deployment ready once it exists).
+          readyWhen:
+            - ${each.status.?observedGeneration.orValue(0) >= each.metadata.generation}
+            - ${each.status.?availableReplicas.orValue(0) >= each.spec.replicas}
+          forEach:
+            - s: >-
+                ${schema.spec.services.filter(k, has(schema.spec.services[k].build)).sort()
+                   .map(k, {'name': k, 'svc': schema.spec.services[k]})}
+          template:
+            apiVersion: apps/v1
+            kind: Deployment
+            metadata: &deployMeta
+              name: ${schema.metadata.name + '-' + s.name}
+              labels:
+                kube-compose.dev/app: ${schema.metadata.name}
+                kube-compose.dev/service: ${s.name}
+            spec:
+              replicas: &replicas ${s.svc.?deploy.?replicas.orValue(s.svc.?scale.orValue(1))}
+              strategy: &strategy
+                # RWO volumes can't attach to two pods during a rolling update.
+                type: >-
+                  ${s.svc.?volumes.orValue([]).exists(v, v.contains(':') &&
+                      !schema.spec.volumes[v.split(':')[0]].external &&
+                      schema.spec.volumes[v.split(':')[0]].?x__dash__kube__dash__compose.?access_modes
+                        .orValue(['ReadWriteOnce']).exists(m, m == 'ReadWriteOnce'))
+                    ? 'Recreate' : 'RollingUpdate'}
+              selector: &selector
+                matchLabels:
+                  kube-compose.dev/app: ${schema.metadata.name}
+                  kube-compose.dev/service: ${s.name}
+              template:
+                metadata: &podMeta
+                  labels:
+                    kube-compose.dev/app: ${schema.metadata.name}
+                    kube-compose.dev/service: ${s.name}
+                  annotations: ${s.svc.?annotations.orValue({})}
+                  # Compose `labels` go here too, once the kro maps library merge is confirmed.
+                spec:
+                  <<: &podSpec
+                    # No imagePullSecrets on purpose: when a pod lists none, Kubernetes
+                    # adds its ServiceAccount's, which is how many platforms provide
+                    # pull access. Add them here only if your platform needs it.
+                    serviceAccountName: ${s.svc.?x__dash__kube__dash__compose.?service_account.orValue('default')}
+                    # Compose's /run/secrets is where the kubelet mounts the ServiceAccount
+                    # token. With secrets, the token files are part of the projected
+                    # /run/secrets volume instead (same paths), so the automount is off.
+                    automountServiceAccountToken: ${size(s.svc.?secrets.orValue([])) == 0}
+                    # Compose doesn't inject Docker-link variables (DB_PORT=tcp://…); they
+                    # can clash with an app's own settings.
+                    enableServiceLinks: false
+                    nodeSelector: ${s.svc.?x__dash__kube__dash__compose.?node_selector.orValue({})}
+                    terminationGracePeriodSeconds: >-
+                      ${has(s.svc.stop_grace_period)
+                        ? (duration(s.svc.stop_grace_period).getMilliseconds() + 999) / 1000
+                        : omit()}
+                    securityContext:
+                      runAsUser: >-
+                        ${has(s.svc.user) ? int(s.svc.user.split(':')[0]) : omit()}
+                      runAsGroup: >-
+                        ${has(s.svc.user) && s.svc.user.contains(':') ? int(s.svc.user.split(':')[1]) : omit()}
+                    volumes: >-
+                      ${lists.range(size(s.svc.?volumes.orValue([]))).map(i,
+                          !s.svc.volumes[i].contains(':')
+                            ? {'name': 'v' + string(i), 'emptyDir': {}}
+                            : {'name': 'v' + string(i), 'persistentVolumeClaim': {'claimName':
+                                schema.spec.volumes[s.svc.volumes[i].split(':')[0]].external
+                                  ? schema.spec.volumes[s.svc.volumes[i].split(':')[0]].name
+                                  : schema.metadata.name + '-' + s.svc.volumes[i].split(':')[0].replace('_', '-')}})
+                      + lists.range(size(s.svc.?tmpfs.orValue([]))).map(i,
+                          {'name': 't' + string(i), 'emptyDir': {'medium': 'Memory'}})
+                      + (size(s.svc.?configs.orValue([])) == 0 ? [] : [{'name': 'configs', 'configMap': {
+                          'name': schema.metadata.name,
+                          'items': s.svc.configs.map(e, {'key': e.source, 'path': e.source, 'mode': e.?mode.orValue(292)})}}])
+                      + (size(s.svc.?secrets.orValue([])) == 0 ? [] : [{'name': 'secrets', 'projected': {
+                          'defaultMode': 292,
+                          'sources': [
+                            {'secret': {'name': schema.metadata.name,
+                              'items': s.svc.secrets.map(e, {'key': e.source,
+                                'path': e.?target.orValue('') == '' || e.target.startsWith('/') ? e.source : e.target,
+                                'mode': e.?mode.orValue(292)})}},
+                            {'serviceAccountToken': {'path': 'kubernetes.io/serviceaccount/token', 'expirationSeconds': 3607}},
+                            {'configMap': {'name': 'kube-root-ca.crt',
+                              'items': [{'key': 'ca.crt', 'path': 'kubernetes.io/serviceaccount/ca.crt'}]}},
+                            {'downwardAPI': {'items': [{'path': 'kubernetes.io/serviceaccount/namespace',
+                              'fieldRef': {'apiVersion': 'v1', 'fieldPath': 'metadata.namespace'}}]}}]}}])}
+                  containers:
+                    - <<: &container
+                        name: ${s.name}
+                        command: ${s.svc.?entrypoint.orValue([])}
+                        args: ${s.svc.?command.orValue([])}
+                        workingDir: >-
+                          ${has(s.svc.working_dir) ? s.svc.working_dir : omit()}
+                        imagePullPolicy: >-
+                          ${has(s.svc.pull_policy) && s.svc.pull_policy != 'build'
+                            ? {'always': 'Always', 'never': 'Never', 'missing': 'IfNotPresent',
+                               'if_not_present': 'IfNotPresent'}[s.svc.pull_policy]
+                            : omit()}
+                        # Plain values only: secrets are files under /run/secrets, as in Compose.
+                        env: >-
+                          ${s.svc.?environment.orValue({}).map(k, k).sort().map(k, {'name': k, 'value': s.svc.environment[k]})}
+                        ports: >-
+                          ${(s.svc.?ports.orValue([]) + s.svc.?expose.orValue([])).map(p, {
+                              'containerPort': int(p.split('/')[0].split(':')[size(p.split('/')[0].split(':')) - 1]),
+                              'protocol': p.contains('/') ? p.split('/')[1].upperAscii() : 'TCP'})}
+                        readinessProbe: >-
+                          ${has(s.svc.healthcheck) && has(s.svc.healthcheck.test) && !s.svc.healthcheck.disable &&
+                            size(s.svc.healthcheck.test) > 0 && s.svc.healthcheck.test[0] != 'NONE'
+                            ? {
+                                'exec': {'command': s.svc.healthcheck.test[0] == 'CMD-SHELL'
+                                  ? ['/bin/sh', '-c', s.svc.healthcheck.test[1]]
+                                  : s.svc.healthcheck.test.slice(1, size(s.svc.healthcheck.test))},
+                                'periodSeconds': (duration(s.svc.healthcheck.interval).getMilliseconds() + 999) / 1000,
+                                'timeoutSeconds': (duration(s.svc.healthcheck.timeout).getMilliseconds() + 999) / 1000,
+                                'failureThreshold': s.svc.healthcheck.retries}
+                            : omit()}
+                        # startupProbe for start_period: same command,
+                        # failureThreshold = ceil(start_period / start_interval). Omitted here for length.
+                        resources:
+                          limits:
+                            cpu: >-
+                              ${s.svc.?deploy.?resources.?limits.?cpus.hasValue()
+                                ? s.svc.deploy.resources.limits.cpus : omit()}
+                            # Compose memory suffixes are powers of 1024; anything else is a Kubernetes quantity.
+                            memory: >-
+                              ${!s.svc.?deploy.?resources.?limits.?memory.hasValue() ? omit() :
+                                s.svc.deploy.resources.limits.memory.matches('^[0-9.]+[bkmgBKMG][bB]?$')
+                                  ? string(int(double(s.svc.deploy.resources.limits.memory.find('^[0-9.]+'))
+                                      * {'b': 1.0, 'k': 1024.0, 'm': 1048576.0, 'g': 1073741824.0}[
+                                          s.svc.deploy.resources.limits.memory.lowerAscii().find('[bkmg]')]))
+                                  : s.svc.deploy.resources.limits.memory}
+                          requests:
+                            cpu: >-
+                              ${s.svc.?deploy.?resources.?reservations.?cpus.hasValue()
+                                ? s.svc.deploy.resources.reservations.cpus : omit()}
+                            memory: >-
+                              ${!s.svc.?deploy.?resources.?reservations.?memory.hasValue() ? omit() :
+                                s.svc.deploy.resources.reservations.memory.matches('^[0-9.]+[bkmgBKMG][bB]?$')
+                                  ? string(int(double(s.svc.deploy.resources.reservations.memory.find('^[0-9.]+'))
+                                      * {'b': 1.0, 'k': 1024.0, 'm': 1048576.0, 'g': 1073741824.0}[
+                                          s.svc.deploy.resources.reservations.memory.lowerAscii().find('[bkmg]')]))
+                                  : s.svc.deploy.resources.reservations.memory}
+                        securityContext:
+                          readOnlyRootFilesystem: ${s.svc.?read_only.orValue(false)}
+                        # Secrets: the whole /run/secrets directory (secrets plus the
+                        # ServiceAccount token files), so rotated values arrive without a
+                        # restart. Absolute targets get their own subPath mount (no live updates).
+                        volumeMounts: >-
+                          ${lists.range(size(s.svc.?volumes.orValue([]))).map(i,
+                              !s.svc.volumes[i].contains(':')
+                                ? {'name': 'v' + string(i), 'mountPath': s.svc.volumes[i]}
+                                : {'name': 'v' + string(i), 'mountPath': s.svc.volumes[i].split(':')[1],
+                                   'readOnly': size(s.svc.volumes[i].split(':')) > 2 && s.svc.volumes[i].split(':')[2] == 'ro'})
+                          + lists.range(size(s.svc.?tmpfs.orValue([]))).map(i,
+                              {'name': 't' + string(i), 'mountPath': s.svc.tmpfs[i]})
+                          + s.svc.?configs.orValue([]).map(e, {'name': 'configs',
+                              'mountPath': e.?target.orValue('/' + e.source), 'subPath': e.source, 'readOnly': true})
+                          + (size(s.svc.?secrets.orValue([])) == 0 ? []
+                              : [{'name': 'secrets', 'mountPath': '/run/secrets', 'readOnly': true}])
+                          + s.svc.?secrets.orValue([])
+                              .filter(e, e.?target.orValue('').startsWith('/'))
+                              .map(e, {'name': 'secrets', 'mountPath': e.target, 'subPath': e.source, 'readOnly': true})}
+                      image: ${builds.filter(b, b.metadata.labels['kube-compose.dev/service'] == s.name)[0].status.imageRef}
+
+        prebuiltDeployments:
+          # The ComposeApp is Ready only when every service's current spec is rolled
+          # out and available (kro otherwise counts a Deployment ready once it exists).
+          readyWhen:
+            - ${each.status.?observedGeneration.orValue(0) >= each.metadata.generation}
+            - ${each.status.?availableReplicas.orValue(0) >= each.spec.replicas}
+          forEach:
+            - s: >-
+                ${schema.spec.services.filter(k, !has(schema.spec.services[k].build)).sort()
+                   .map(k, {'name': k, 'svc': schema.spec.services[k]})}
+          template:
+            apiVersion: apps/v1
+            kind: Deployment
+            metadata: *deployMeta
+            spec:
+              replicas: *replicas
+              strategy: *strategy
+              selector: *selector
+              template:
+                metadata: *podMeta
+                spec:
+                  <<: *podSpec
+                  containers:
+                    - <<: *container
+                      image: ${s.svc.image}
+
+        # ---- networking -------------------------------------------------------
+        services:
+          forEach:
+            - s: >-
+                ${schema.spec.services.filter(k,
+                    size(schema.spec.services[k].?ports.orValue([])) + size(schema.spec.services[k].?expose.orValue([])) > 0)
+                  .sort().map(k, {'name': k, 'svc': schema.spec.services[k]})}
+          template:
+            apiVersion: v1
+            kind: Service
+            metadata:
+              name: ${s.name}       # exactly the Compose service name, so `db:5432` resolves
+              labels:
+                kube-compose.dev/app: ${schema.metadata.name}
+            spec:
+              selector:
+                kube-compose.dev/app: ${schema.metadata.name}
+                kube-compose.dev/service: ${s.name}
+              ports: >-
+                ${(s.svc.?ports.orValue([]) + s.svc.?expose.orValue([])).map(p, {
+                    'name': 'p' + p.split('/')[0].split(':')[0] + '-' + (p.contains('/') ? p.split('/')[1] : 'tcp'),
+                    'port': int(p.split('/')[0].split(':')[0]),
+                    'targetPort': int(p.split('/')[0].split(':')[size(p.split('/')[0].split(':')) - 1]),
+                    'protocol': p.contains('/') ? p.split('/')[1].upperAscii() : 'TCP'})}
+
+        # Requires Gateway API CRDs. On clusters without them set `enabled: false`.
+        routes:
+          enabled: true
+          forEach:
+            - r: >-
+                ${schema.spec.services.map(k, k).sort().map(k,
+                    lists.range(size(schema.spec.services[k].?x__dash__kube__dash__compose.?routes.orValue([]))).map(i,
+                      {'svc': k, 'i': i, 'route': schema.spec.services[k].x__dash__kube__dash__compose.routes[i]}))
+                  .flatten()}
+          template:
+            apiVersion: gateway.networking.k8s.io/v1
+            kind: HTTPRoute
+            metadata:
+              name: ${schema.metadata.name + '-' + r.svc + '-' + string(r.i)}
+            spec:
+              parentRefs:
+                - name: ${schema.spec.?x__dash__kube__dash__compose.?gateway.?parent_ref.?name.orValue('shared-gw')}
+                  namespace: ${schema.spec.?x__dash__kube__dash__compose.?gateway.?parent_ref.?namespace.orValue('gateway-system')}
+              hostnames: ${r.route.?hostnames.orValue([])}
+              rules:
+                - matches:
+                    - path: { type: PathPrefix, value: "${r.route.path}" }
+                  backendRefs:
+                    - name: ${r.svc}
+                      port: ${r.route.port}

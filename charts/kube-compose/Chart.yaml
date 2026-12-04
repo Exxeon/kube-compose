@@ -1,0 +1,25 @@
+apiVersion: v2
+name: kube-compose
+description: Docker Compose for Kubernetes. A ComposeApp API built on kro, with in-cluster BuildKit builds.
+type: application
+version: 0.1.0-dev
+appVersion: 0.1.0-dev
+home: https://github.com/Exxeon/kube-compose
+sources:
+  - https://github.com/Exxeon/kube-compose
+annotations:
+  artifacthub.io/license: Apache-2.0
+keywords:
+  - compose
+  - kro
+  - buildkit
+maintainers:
+  - name: Gideon Maree
+    url: https://github.com/giepa
+  - name: Segun Matthews
+    url: https://github.com/Davitron
+dependencies:
+  - name: kro
+    version: 0.10.0
+    repository: oci://registry.k8s.io/kro/charts
+    condition: kro.enabled

@@ -1,0 +1,77 @@
+name: Chart
+
+on:
+  push:
+    branches:
+      - main
+      - release-*
+  pull_request: {}
+
+env:
+  HELM_VERSION: 'v4.2.1'
+  HELM_UNITTEST_VERSION: 'v1.3.0'
+  KIND_VERSION: 'v0.31.0'
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Helm
+        run: |
+          curl -fsSL "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz" | tar -xz -C /tmp
+          sudo install /tmp/linux-amd64/helm /usr/local/bin/helm
+
+      - name: Build chart dependencies
+        run: helm dependency build charts/kube-compose
+
+      - name: Check values.schema.json is up to date
+        run: |
+          python3 -c 'import yaml' 2>/dev/null || sudo apt-get install -y python3-yaml
+          hack/gen-values-schema.py --check
+
+      - name: Lint
+        run: |
+          helm lint charts/kube-compose --strict \
+            --set registry.host=registry.example.com --set registry.push.secretName=push
+          helm lint charts/kube-compose --strict --set controller.enabled=false \
+            --set buildkit.securityMode=userns --set namespace.create=true
+
+  unit-test:
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Helm and helm-unittest
+        run: |
+          curl -fsSL "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz" | tar -xz -C /tmp
+          sudo install /tmp/linux-amd64/helm /usr/local/bin/helm
+          helm plugin install https://github.com/helm-unittest/helm-unittest --version "${HELM_UNITTEST_VERSION}" --verify=false
+
+      - name: Build chart dependencies
+        run: helm dependency build charts/kube-compose
+
+      - name: Unit test
+        run: helm unittest charts/kube-compose
+
+  e2e:
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Helm and kind
+        run: |
+          curl -fsSL "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz" | tar -xz -C /tmp
+          sudo install /tmp/linux-amd64/helm /usr/local/bin/helm
+          curl -fsSLo /tmp/kind "https://kind.sigs.k8s.io/dl/${KIND_VERSION}/kind-linux-amd64"
+          sudo install /tmp/kind /usr/local/bin/kind
+
+      - name: End-to-end test on kind
+        run: hack/e2e.sh

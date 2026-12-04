@@ -1,0 +1,113 @@
+suite: ResourceGraphDefinitions from values
+templates:
+  - templates/rgds.yaml
+tests:
+  - it: renders the default composeapp RGD with resources sorted by id
+    asserts:
+      - hasDocuments:
+          count: 1
+      - isKind:
+          of: ResourceGraphDefinition
+      - equal:
+          path: metadata.name
+          value: composeapp
+      - equal:
+          path: spec.schema.kind
+          value: ComposeApp
+      - equal:
+          path: spec.resources[0].id
+          value: appConfig
+      - equal:
+          path: spec.resources[1].id
+          value: builds
+      - equal:
+          path: spec.resources[2].id
+          value: builtDeployments
+      - equal:
+          path: spec.resources[3].id
+          value: prebuiltDeployments
+      - equal:
+          path: spec.resources[4].id
+          value: routes
+      - equal:
+          path: spec.resources[5].id
+          value: services
+      - equal:
+          path: spec.resources[6].id
+          value: volumes
+      - lengthEqual:
+          path: spec.resources
+          count: 7
+
+  - it: removes the chart-only enabled key and never runs CEL through tpl
+    asserts:
+      - notExists:
+          path: spec.resources[4].enabled
+      - equal:
+          path: spec.resources[1].template.spec.secretName
+          value: ${schema.metadata.name}
+
+  - it: skips a resource with enabled false
+    set:
+      rgds.composeapp.spec.resources.routes.enabled: false
+    asserts:
+      - lengthEqual:
+          path: spec.resources
+          count: 6
+      - equal:
+          path: spec.resources[5].id
+          value: volumes
+
+  - it: merges an override into one resource and keeps the rest
+    set:
+      rgds.composeapp.spec.resources.builds.readyWhen:
+        - ${each.status.phase == 'Succeeded'}
+    asserts:
+      - equal:
+          path: spec.resources[1].readyWhen
+          value:
+            - ${each.status.phase == 'Succeeded'}
+      - equal:
+          path: spec.resources[1].template.kind
+          value: Build
+
+  - it: adds a new resource by key
+    set:
+      rgds.composeapp.spec.resources.builtPdbs:
+        forEach:
+          - d: ${builtDeployments}
+        template:
+          apiVersion: policy/v1
+          kind: PodDisruptionBudget
+          metadata:
+            name: ${d.metadata.name}
+    asserts:
+      - equal:
+          path: spec.resources[3].id
+          value: builtPdbs
+
+  - it: renders nothing for a disabled RGD
+    set:
+      rgds.composeapp.enabled: false
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: rejects two RGDs with the same group and kind
+    set:
+      rgds.copy:
+        enabled: true
+        spec:
+          schema: { group: compose.kube-compose.dev, apiVersion: v1alpha1, kind: ComposeApp }
+          resources: {}
+    asserts:
+      - failedTemplate:
+          errorPattern: both declare compose.kube-compose.dev/ComposeApp
+
+  - it: rejects a resource key that isn't a valid kro id
+    set:
+      rgds.composeapp.spec.resources.bad-id:
+        template: {}
+    asserts:
+      - failedTemplate:
+          errorPattern: "'bad-id' does not match pattern"

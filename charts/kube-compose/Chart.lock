@@ -1,0 +1,6 @@
+dependencies:
+- name: kro
+  repository: oci://registry.k8s.io/kro/charts
+  version: 0.10.0
+digest: sha256:a99d4f9cfb9580c48640f057f0655ee72c2f512b59fc13a21a8d698a334eea52
+generated: "2026-12-02T12:58:57.055235+01:00"

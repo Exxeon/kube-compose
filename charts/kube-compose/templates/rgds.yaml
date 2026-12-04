@@ -1,0 +1,38 @@
+{{- /*
+Renders one ResourceGraphDefinition per enabled entry in .Values.rgds.
+spec.resources is a map keyed by kro resource id; kro expects a list.
+Values are copied with toYaml and never passed through tpl, so ${…} CEL reaches kro untouched.
+*/ -}}
+{{- $kinds := dict }}
+{{- range $name := keys .Values.rgds | sortAlpha }}
+{{- $rgd := index $.Values.rgds $name }}
+{{- if $rgd.enabled }}
+{{- $schema := $rgd.spec.schema }}
+{{- $kindKey := printf "%s/%s" ($schema.group | default "kro.run") $schema.kind }}
+{{- if hasKey $kinds $kindKey }}
+{{- fail (printf "rgds.%s and rgds.%s both declare %s" (index $kinds $kindKey) $name $kindKey) }}
+{{- end }}
+{{- $_ := set $kinds $kindKey $name }}
+{{- $resources := list }}
+{{- range $id := keys ($rgd.spec.resources | default dict) | sortAlpha }}
+{{- $res := index $rgd.spec.resources $id }}
+{{- if and $res (ne (toString (dig "enabled" true $res)) "false") }}
+{{- if not (regexMatch "^[a-zA-Z][a-zA-Z0-9]*$" $id) }}
+{{- fail (printf "rgds.%s.spec.resources.%s: id must match ^[a-zA-Z][a-zA-Z0-9]*$" $name $id) }}
+{{- end }}
+{{- $resources = append $resources (merge (dict "id" $id) (omit $res "enabled" "id")) }}
+{{- end }}
+{{- end }}
+---
+apiVersion: kro.run/v1alpha1
+kind: ResourceGraphDefinition
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "kube-compose.labels" $ | nindent 4 }}
+spec:
+  {{- omit $rgd.spec "resources" | toYaml | nindent 2 }}
+  resources:
+    {{- $resources | toYaml | nindent 4 }}
+{{- end }}
+{{- end }}

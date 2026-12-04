@@ -1,0 +1,151 @@
+{{- $name := include "kube-compose.buildkitd.name" . -}}
+{{- $selector := include "kube-compose.selectorLabels" (dict "ctx" . "component" "buildkitd") -}}
+{{- $rootless := include "kube-compose.buildkitd.rootless" . -}}
+{{- $dataDir := include "kube-compose.buildkitd.dataDir" . -}}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "kube-compose.buildkitd.serviceAccountName" . }}
+  labels:
+    {{- include "kube-compose.componentLabels" (dict "ctx" . "component" "buildkitd") | nindent 4 }}
+# buildkitd never talks to the Kubernetes API (design 8.2).
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "kube-compose.componentLabels" (dict "ctx" . "component" "buildkitd") | nindent 4 }}
+spec:
+  # Headless: the controller picks a replica itself to keep its cache warm (design 8.1).
+  clusterIP: None
+  selector:
+    {{- $selector | nindent 4 }}
+  ports:
+    - name: grpc
+      port: {{ include "kube-compose.buildkitd.port" . }}
+      targetPort: grpc
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "kube-compose.componentLabels" (dict "ctx" . "component" "buildkitd") | nindent 4 }}
+spec:
+  serviceName: {{ $name }}
+  replicas: {{ .Values.buildkit.replicas }}
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      {{- $selector | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "kube-compose.componentLabels" (dict "ctx" . "component" "buildkitd") | nindent 8 }}
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/buildkitd-config.yaml") . | sha256sum | trunc 16 }}
+    spec:
+      serviceAccountName: {{ include "kube-compose.buildkitd.serviceAccountName" . }}
+      automountServiceAccountToken: false
+      {{- if not $rootless }}
+      # userns mode: root in the container maps to an unprivileged host UID range.
+      hostUsers: false
+      {{- end }}
+      {{- with .Values.buildkit.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.buildkit.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.buildkit.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: buildkitd
+          image: {{ include "kube-compose.buildkitd.image" . }}
+          args:
+            - --config=/etc/buildkit/buildkitd.toml
+            {{- if $rootless }}
+            - --oci-worker-no-process-sandbox
+            {{- end }}
+            {{- range .Values.buildkit.extraArgs }}
+            - {{ . | quote }}
+            {{- end }}
+          env:
+            # Used by buildctl in the probes.
+            - name: BUILDKIT_HOST
+              value: {{ include "kube-compose.buildkitd.socket" . }}
+          ports:
+            - name: grpc
+              containerPort: {{ include "kube-compose.buildkitd.port" . }}
+          readinessProbe:
+            exec:
+              command: [buildctl, debug, workers]
+            initialDelaySeconds: 5
+            periodSeconds: 30
+          livenessProbe:
+            exec:
+              command: [buildctl, debug, workers]
+            initialDelaySeconds: 5
+            periodSeconds: 30
+          securityContext:
+            {{- if $rootless }}
+            # Pod Security Baseline: non-root, no seccomp/AppArmor override.
+            # Privilege escalation is needed by rootlesskit's newuidmap.
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: true
+            {{- else }}
+            # Privileged inside a user namespace (hostUsers: false).
+            privileged: true
+            {{- end }}
+            {{- if .Values.buildkit.seccompProfile.type }}
+            seccompProfile:
+              {{- toYaml .Values.buildkit.seccompProfile | nindent 14 }}
+            {{- end }}
+            {{- if .Values.buildkit.appArmorProfile.type }}
+            appArmorProfile:
+              {{- toYaml .Values.buildkit.appArmorProfile | nindent 14 }}
+            {{- end }}
+          resources:
+            {{- toYaml .Values.buildkit.resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: {{ $dataDir }}
+            - name: config
+              mountPath: /etc/buildkit
+              readOnly: true
+            - name: certs
+              mountPath: /certs
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: {{ $name }}
+        # Written and rotated by the build controller (design 11.6). buildkitd
+        # waits in ContainerCreating until it exists.
+        - name: certs
+          secret:
+            secretName: {{ include "kube-compose.buildkitd.tlsSecretName" . }}
+        {{- if not .Values.buildkit.persistence.enabled }}
+        - name: data
+          emptyDir: {}
+        {{- end }}
+  {{- if .Values.buildkit.persistence.enabled }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        {{- with .Values.buildkit.persistence.storageClass }}
+        storageClassName: {{ . }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.buildkit.persistence.size }}
+  {{- end }}
