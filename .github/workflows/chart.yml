@@ -16,7 +16,7 @@ permissions:
   contents: read
 
 jobs:
-  lint:
+  chart-lint:
     runs-on: ubuntu-26.04
     steps:
       - name: Checkout
@@ -42,7 +42,7 @@ jobs:
           helm lint charts/kube-compose --strict --set controller.enabled=false \
             --set buildkit.securityMode=userns --set namespace.create=true
 
-  unit-test:
+  chart-unit-test:
     runs-on: ubuntu-26.04
     steps:
       - name: Checkout
@@ -74,4 +74,8 @@ jobs:
           sudo install /tmp/kind /usr/local/bin/kind
 
       - name: End-to-end test on kind
+        env:
+          # Built from github.com/Exxeon/kube-compose: the pushed PR head, not the
+          # merge commit GitHub creates for the pull_request event.
+          E2E_GIT_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
         run: hack/e2e.sh
