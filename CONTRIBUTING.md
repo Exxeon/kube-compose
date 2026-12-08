@@ -43,9 +43,28 @@ git push --force-with-lease
   example `docs: describe build secrets`. Pull requests are squash-merged with
   the title as the commit message. Mark breaking changes with `!`, as in
   `feat!: rename the ComposeApp group`.
+  The title decides the next release: `feat` bumps the minor version, `fix` and
+  `perf` the patch version, and `!` the major version. Other types don't
+  release.
 - A maintainer other than the last person to push must approve the pull
   request, all checks must pass, and all review threads must be resolved
   before it can be merged.
+
+## Releases
+
+Every merge to `main` runs the CI workflow's `publish` job once all checks
+pass. If git-cliff finds `feat`, `fix` or `perf` commits since the last tag, it
+tags the next version, pushes the controller image and the Helm chart to GHCR,
+and creates a GitHub release with notes from the commit titles. Otherwise it
+publishes a development build, versioned like `0.0.0-20261208120000-abcdef123456`:
+
+- image `ghcr.io/exxeon/kube-compose-build-controller:<version>`;
+- chart `oci://ghcr.io/exxeon/charts/kube-compose`, with `appVersion` set to
+  the same version.
+
+To release a specific version, such as a release candidate, run the CI
+workflow by hand with a `version`, or push a `v*` tag. Both only publish
+commits on `main` or a `release-*` branch.
 
 ## Reporting security issues
 

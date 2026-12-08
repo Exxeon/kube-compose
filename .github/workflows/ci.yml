@@ -5,12 +5,34 @@ on:
     branches:
       - main
       - release-*
+    tags:
+      - 'v*'
   pull_request: {}
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release version (e.g. v0.2.0 or v0.2.0-rc.1); leave empty for a development build
+        type: string
+        required: false
+
+env:
+  GO_VERSION: '1.26.8'
+  GOLANGCI_VERSION: 'v2.12.0'
+  DOCKER_BUILDX_VERSION: 'v0.24.0'
+  HELM_VERSION: 'v4.2.1'
+  HELM_UNITTEST_VERSION: 'v1.3.0'
+  KIND_VERSION: 'v0.31.0'
+  GIT_CLIFF_VERSION: '2.14.2'
+
+  IMAGE: ghcr.io/exxeon/kube-compose-build-controller
+  CHART_REPO: oci://ghcr.io/exxeon/charts
 
 permissions:
   contents: read
 
 jobs:
+  # Every commit in a pull request needs a Developer Certificate of Origin
+  # sign-off from its author. See CONTRIBUTING.md.
   dco:
     if: ${{ github.event_name == 'pull_request' }}
     runs-on: ubuntu-26.04
@@ -35,3 +57,343 @@ jobs:
             fi
           done
           exit "$missing"
+
+  lint:
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Setup git-cliff
+        uses: taiki-e/install-action@v2
+        with:
+          tool: git-cliff@${{ env.GIT_CLIFF_VERSION }}
+
+      - name: Validate release configuration
+        run: git-cliff --unreleased --bump --context > /dev/null
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false  # The golangci-lint action does its own caching.
+
+      - name: Check go mod tidy
+        run: go mod tidy && git diff --exit-code go.mod go.sum
+
+      - name: Check generated code and CRD
+        run: make check-generated
+
+      - name: Lint
+        uses: golangci/golangci-lint-action@v9
+        with:
+          version: ${{ env.GOLANGCI_VERSION }}
+
+  unit-test:
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+
+      - name: Run unit and envtest tests
+        run: make test
+
+  build:
+    runs-on: ubuntu-26.04
+    strategy:
+      fail-fast: true
+      matrix:
+        arch:
+          - amd64
+          - arm64
+    steps:
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@v4
+        with:
+          version: ${{ env.DOCKER_BUILDX_VERSION }}
+
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      # The Dockerfile cross-compiles, so arm64 needs no emulation.
+      - name: Build image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/${{ matrix.arch }}
+          cache-from: type=gha,scope=${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.arch }}
+          push: false
+
+  chart-lint:
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Helm
+        run: |
+          curl -fsSL "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz" | tar -xz -C /tmp
+          sudo install /tmp/linux-amd64/helm /usr/local/bin/helm
+
+      - name: Build chart dependencies
+        run: helm dependency build charts/kube-compose
+
+      - name: Check values.schema.json is up to date
+        run: |
+          python3 -c 'import yaml' 2>/dev/null || sudo apt-get install -y python3-yaml
+          hack/gen-values-schema.py --check
+
+      - name: Lint
+        run: |
+          helm lint charts/kube-compose --strict \
+            --set registry.host=registry.example.com --set registry.push.secretName=push
+          helm lint charts/kube-compose --strict --set controller.enabled=false \
+            --set buildkit.securityMode=userns --set namespace.create=true
+
+  chart-unit-test:
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Helm and helm-unittest
+        run: |
+          curl -fsSL "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz" | tar -xz -C /tmp
+          sudo install /tmp/linux-amd64/helm /usr/local/bin/helm
+          helm plugin install https://github.com/helm-unittest/helm-unittest --version "${HELM_UNITTEST_VERSION}" --verify=false
+
+      - name: Build chart dependencies
+        run: helm dependency build charts/kube-compose
+
+      - name: Unit test
+        run: helm unittest charts/kube-compose
+
+  e2e:
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Helm and kind
+        run: |
+          curl -fsSL "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz" | tar -xz -C /tmp
+          sudo install /tmp/linux-amd64/helm /usr/local/bin/helm
+          curl -fsSLo /tmp/kind "https://kind.sigs.k8s.io/dl/${KIND_VERSION}/kind-linux-amd64"
+          sudo install /tmp/kind /usr/local/bin/kind
+
+      - name: End-to-end test on kind
+        env:
+          # Built from github.com/Exxeon/kube-compose: the pushed PR head, not the
+          # merge commit GitHub creates for the pull_request event.
+          E2E_GIT_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+          # Authenticates the check that the commit is on GitHub, so it isn't
+          # rate-limited on shared runners.
+          GITHUB_TOKEN: ${{ github.token }}
+        run: hack/e2e.sh
+
+  # Publishes the controller image and the Helm chart to GHCR.
+  #   - main: a release when git-cliff finds feat or fix commits since the last
+  #     tag (the squash-merged PR title decides), otherwise a development build.
+  #   - v* tags and manual runs with a version: that release.
+  #   - release-* branches and manual runs without a version: a development build.
+  publish:
+    if: ${{ github.event_name != 'pull_request' }}
+    runs-on: ubuntu-26.04
+    needs:
+      - lint
+      - unit-test
+      - build
+      - chart-lint
+      - chart-unit-test
+      - e2e
+    # Calculate versions after acquiring the lock and fetching current tags.
+    concurrency:
+      group: ghcr-publishing
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Setup git-cliff
+        uses: taiki-e/install-action@v2
+        with:
+          tool: git-cliff@${{ env.GIT_CLIFF_VERSION }}
+
+      - name: Set version
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
+        shell: bash
+        run: |
+          # Manual runs and tag pushes can name any commit. Only publish ones
+          # that went through review: on main, or on a release-* branch.
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch || "$GITHUB_REF_TYPE" == tag ]]; then
+            reviewed=false
+            for branch in $(git for-each-ref --format='%(refname)' refs/remotes/origin/main 'refs/remotes/origin/release-*'); do
+              if git merge-base --is-ancestor "$GITHUB_SHA" "$branch"; then
+                reviewed=true
+                break
+              fi
+            done
+            if [[ "$reviewed" != true ]]; then
+              echo "::error::Only commits on main or a release-* branch can be published. Merge the change first."
+              exit 1
+            fi
+          fi
+
+          version="$REQUESTED_VERSION"
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            if [[ -n "$version" && "$version" != "$GITHUB_REF_NAME" ]]; then
+              echo "::error::The requested version must match the Git tag."
+              exit 1
+            fi
+            version="$GITHUB_REF_NAME"
+          elif [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main ]]; then
+            # Release only when git-cliff finds changes, or retry a tag at HEAD.
+            version=$(git-cliff --use-branch-tags --unreleased --bump --context |
+              jq -r --arg sha "$GITHUB_SHA" '.[0] | select((.commits | length) > 0 or .previous.commit_id == $sha) | .version // empty')
+          fi
+
+          if [[ -n "$version" ]]; then
+            # SemVer without build metadata, which OCI tags cannot represent.
+            number='(0|[1-9][0-9]*)'
+            identifier="($number|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
+            semver="^v$number\\.$number\\.$number(-$identifier(\\.$identifier)*)?$"
+            if [[ ! "$version" =~ $semver || ${#version} -gt 128 ]]; then
+              echo "::error::Use a version such as v0.1.0 or v0.1.0-rc.1 (at most 128 characters, without build metadata)."
+              exit 1
+            fi
+            # A release tag must always identify the commit being published.
+            if git show-ref --verify --quiet "refs/tags/$version"; then
+              tagged_commit=$(git rev-parse "refs/tags/$version^{commit}")
+              if [[ "$tagged_commit" != "$GITHUB_SHA" ]]; then
+                echo "::error::The release tag already points to a different commit."
+                exit 1
+              fi
+            fi
+            echo "RELEASE=true" >> "$GITHUB_ENV"
+          else
+            timestamp=$(date -u -d "@$(git show -s --format=%ct)" +%Y%m%d%H%M%S)
+            version="v0.0.0-$timestamp-$(git rev-parse --short=12 HEAD)"
+          fi
+
+          # Git tags carry the v; image tags and chart versions don't.
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          echo "CHART_VERSION=${version#v}" >> "$GITHUB_ENV"
+
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@v4
+        with:
+          version: ${{ env.DOCKER_BUILDX_VERSION }}
+
+      - name: Install Helm
+        run: |
+          curl -fsSL "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz" | tar -xz -C /tmp
+          sudo install /tmp/linux-amd64/helm /usr/local/bin/helm
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Log in to GHCR with Helm
+        env:
+          GH_ACTOR: ${{ github.actor }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "$GH_TOKEN" | helm registry login ghcr.io --username "$GH_ACTOR" --password-stdin
+
+      # Reserve the version before publishing; a failed push must not allow a
+      # later commit to overwrite that version. Retries reuse the existing tag.
+      - name: Record release tag
+        if: env.RELEASE == 'true'
+        shell: bash
+        run: |
+          if ! git show-ref --verify --quiet "refs/tags/$VERSION"; then
+            git -c tag.gpgsign=false tag "$VERSION" "$GITHUB_SHA"
+          fi
+          git push origin "refs/tags/$VERSION"
+
+      - name: Image tags
+        shell: bash
+        run: |
+          {
+            echo "TAGS<<EOF"
+            echo "$IMAGE:$CHART_VERSION"
+            echo "$IMAGE:sha-$GITHUB_SHA"
+            if [[ "$GITHUB_REF" == refs/heads/main ]]; then echo "$IMAGE:main"; fi
+            echo "EOF"
+          } >> "$GITHUB_ENV"
+
+      # GITHUB_TOKEN tag pushes do not trigger another workflow. Publish here
+      # so no second build or extra token is needed.
+      - name: Build and push the controller image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          cache-from: |
+            type=gha,scope=amd64
+            type=gha,scope=arm64
+          push: true
+          tags: ${{ env.TAGS }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ env.CHART_VERSION }}
+
+      # The chart's appVersion is the image tag the controller Deployment uses.
+      - name: Package and push the Helm chart
+        shell: bash
+        run: |
+          helm dependency build charts/kube-compose
+          helm package charts/kube-compose --version "$CHART_VERSION" --app-version "$CHART_VERSION" --destination dist
+          helm push "dist/kube-compose-$CHART_VERSION.tgz" "$CHART_REPO"
+          {
+            echo "Published for linux/amd64 and linux/arm64:"
+            echo
+            echo "- image \`$IMAGE:$CHART_VERSION\`"
+            echo "- chart \`$CHART_REPO/kube-compose\` version \`$CHART_VERSION\`"
+            echo
+            echo '```sh'
+            echo "helm install kc $CHART_REPO/kube-compose --version $CHART_VERSION -n kube-compose-system --create-namespace"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Create the GitHub release
+        if: env.RELEASE == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          if gh release view "$VERSION" > /dev/null 2>&1; then
+            echo "Release $VERSION already exists."
+            exit 0
+          fi
+          git-cliff --current --strip header > notes.md
+          {
+            echo
+            echo "## Install"
+            echo
+            echo '```sh'
+            echo "helm install kc $CHART_REPO/kube-compose --version $CHART_VERSION -n kube-compose-system --create-namespace"
+            echo '```'
+            echo
+            echo "Controller image: \`$IMAGE:$CHART_VERSION\`"
+          } >> notes.md
+          prerelease=()
+          if [[ "$VERSION" == *-* ]]; then prerelease=(--prerelease); fi
+          gh release create "$VERSION" --verify-tag --title "$VERSION" --notes-file notes.md "${prerelease[@]}"
