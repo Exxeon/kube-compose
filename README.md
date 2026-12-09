@@ -12,7 +12,8 @@ file's services, volumes, configs and secrets, and runs them on Kubernetes:
 
 **Status:** early development. The Helm chart (kro, the `ComposeApp` RGD,
 buildkitd, the build controller and the admission policies) deploys services
-with prebuilt images and services built from git. There's no release yet.
+with prebuilt images and services built from git. The latest release is
+[v0.1.0](https://github.com/Exxeon/kube-compose/releases/tag/v0.1.0).
 
 ## Try it on kind
 
@@ -20,8 +21,8 @@ with prebuilt images and services built from git. There's no release yet.
 kind create cluster
 kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.4.0/standard-install.yaml
 
-helm dependency build charts/kube-compose
-helm install kc charts/kube-compose -n kube-compose-system --create-namespace \
+helm install kc oci://ghcr.io/exxeon/charts/kube-compose --version 0.1.0 \
+  -n kube-compose-system --create-namespace \
   --set controller.enabled=false --set buildkit.persistence.enabled=false
 # Building from git needs the controller and a registry: see hack/e2e.sh.
 kubectl label namespace kube-compose-system --overwrite \
@@ -31,10 +32,12 @@ kubectl wait rgd/composeapp --for=condition=Ready --timeout=3m
 
 kubectl create namespace team-a
 kubectl -n team-a create secret generic shop --from-literal=db_password=s3cret
-kubectl -n team-a apply -f examples/composeapp-prebuilt.yaml
+kubectl -n team-a apply -f https://raw.githubusercontent.com/Exxeon/kube-compose/v0.1.0/examples/composeapp-prebuilt.yaml
 kubectl -n team-a get composeapp,deploy,svc
 ```
 
+To install from a checkout instead, run `helm dependency build charts/kube-compose`
+and use `charts/kube-compose` in place of the OCI reference.
 `hack/e2e.sh` runs the same steps on a fresh kind cluster and checks the result.
 
 ## Development

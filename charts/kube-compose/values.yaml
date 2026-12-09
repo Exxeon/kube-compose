@@ -28,8 +28,8 @@ kro:
 
 # -- Build controller
 controller:
-  # The controller isn't released yet. Set false to install the rest of the chart
-  # (kro, RGDs, buildkitd) without it; Builds then stay pending.
+  # Set false to install the rest of the chart (kro, RGDs, buildkitd) without
+  # it, e.g. when there's no registry yet; Builds then stay pending.
   enabled: true
   image:
     repository: ghcr.io/exxeon/kube-compose-build-controller
