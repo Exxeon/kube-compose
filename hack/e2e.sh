@@ -53,8 +53,17 @@ dump() {
 trap 'dump' ERR
 
 log "Checking commit $COMMIT is on GitHub"
-curl -fsS -o /dev/null "https://api.github.com/repos/Exxeon/kube-compose/commits/$COMMIT" \
-  || fail "commit $COMMIT isn't pushed to github.com/Exxeon/kube-compose (set E2E_GIT_COMMIT)"
+auth=()
+if [[ -n "${GITHUB_TOKEN:-}" ]]; then auth=(-H "Authorization: Bearer $GITHUB_TOKEN"); fi
+status=$(curl -sS -o /dev/null -w '%{http_code}' ${auth[@]+"${auth[@]}"} \
+  "https://api.github.com/repos/Exxeon/kube-compose/commits/$COMMIT") || status=000
+case "$status" in
+  200) ;;
+  404 | 422) fail "commit $COMMIT isn't pushed to github.com/Exxeon/kube-compose (set E2E_GIT_COMMIT)" ;;
+  # Rate limits and network errors don't prove the commit is missing; the build
+  # step fails later with a clear error if it is.
+  *) log "WARNING: couldn't check the commit on GitHub (HTTP $status), continuing" ;;
+esac
 
 if ! kind get clusters 2>/dev/null | grep -qx "$CLUSTER"; then
   log "Creating kind cluster $CLUSTER"
